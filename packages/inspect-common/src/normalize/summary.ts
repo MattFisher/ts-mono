@@ -1,4 +1,4 @@
-import { isRecord } from "@tsmono/util";
+import { isRecord, nullProtoRecord } from "@tsmono/util";
 
 import type {
   ChatMessage,
@@ -8,6 +8,7 @@ import type {
   ModelUsage,
 } from "../types";
 
+import { normalizeMessagesContent } from "./content";
 import { normalizeModelUsage } from "./events";
 import { normalizeSampleScores } from "./scores";
 
@@ -23,7 +24,7 @@ export const normalizeModelUsageMap = (
     return {};
   }
   let changed = false;
-  const usage: Record<string, ModelUsage> = {};
+  const usage = new Map<string, ModelUsage>();
   for (const [model, entry] of Object.entries(raw)) {
     const normalized = normalizeModelUsage(entry);
     if (normalized === undefined) {
@@ -31,10 +32,10 @@ export const normalizeModelUsageMap = (
       continue;
     }
     if (normalized !== entry) changed = true;
-    usage[model] = normalized;
+    usage.set(model, normalized);
   }
   // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- boundary lift (#555): every entry round-tripped unchanged, so raw already satisfies the type
-  return changed ? usage : (raw as Record<string, ModelUsage>);
+  return changed ? nullProtoRecord(usage) : (raw as Record<string, ModelUsage>);
 };
 
 const isContent = (value: unknown): value is Content =>
@@ -85,6 +86,22 @@ const normalizeInputMessage = (raw: unknown): ChatMessage | undefined => {
     return hasChatMessageContent(message) ? message : undefined;
   }
   return hasChatMessageContent(raw) ? raw : undefined;
+};
+
+/**
+ * Normalize a raw chat message list from a source that skips
+ * `normalizeEvalSample` (Scout's transcript API streams `.eval` sample
+ * messages as written): cleaned as `normalizeSampleInput` cleans a message
+ * list, then legacy tool-use values become their JSON text; a non-list
+ * becomes []. Identity-preserving on clean input.
+ */
+export const normalizeChatMessages = (raw: unknown): ChatMessage[] => {
+  const normalized = normalizeMessagesContent(normalizeSampleInput(raw));
+  if (!Array.isArray(normalized)) return [];
+  const messages = normalized as unknown[];
+  return messages.every(hasChatMessageContent)
+    ? messages
+    : messages.filter(hasChatMessageContent);
 };
 
 /**

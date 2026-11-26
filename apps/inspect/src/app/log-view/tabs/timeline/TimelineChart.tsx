@@ -5,7 +5,6 @@ import {
   Fragment,
   MouseEvent as ReactMouseEvent,
   useCallback,
-  useEffect,
   useRef,
   useState,
 } from "react";
@@ -19,6 +18,7 @@ import {
   type PoolRetune,
 } from "@tsmono/inspect-components/usage";
 import { ErrorPanel } from "@tsmono/react/components";
+import { useUnmount } from "@tsmono/react/hooks";
 
 import { ScoreValue } from "../../../../@types/extraInspect";
 import { SampleSummary } from "../../../../client/api/types";
@@ -26,6 +26,7 @@ import { kScoreTypeOther } from "../../../../constants";
 import { EvalDescriptor } from "../../../samples/descriptor/types";
 import { ScoreValueDisplay } from "../../../samples/header-v2/ScoreValueDisplay";
 
+import { OpenSampleLink, type SampleOpener } from "./OpenSampleLink";
 import { timelineAxisTicks, timelineWindowError } from "./timelineAxis";
 import styles from "./TimelineChart.module.css";
 import {
@@ -172,11 +173,7 @@ export interface TimelineChartProps {
   evalDescriptor?: EvalDescriptor | null;
   /** Amber cross-reference for a hovered limit-terminated dot, if any. */
   limitCrossReference?: (sample: SampleSummary) => string | undefined;
-  onOpenSample?: (
-    id: string | number,
-    epoch: number,
-    event: ReactMouseEvent
-  ) => void;
+  sampleOpener?: SampleOpener;
 }
 
 export const TimelineChart: FC<TimelineChartProps> = (props) => {
@@ -206,7 +203,7 @@ const TimelineChartBody: FC<TimelineChartProps> = ({
   onHoverMarker,
   evalDescriptor,
   limitCrossReference,
-  onOpenSample,
+  sampleOpener,
 }) => {
   const [width, setWidth] = useState(0);
   // Callback ref, not useResizeObserver — the chart renders null until
@@ -255,15 +252,11 @@ const TimelineChartBody: FC<TimelineChartProps> = ({
     }
     popoverCloseTimer.current = window.setTimeout(() => setPopover(null), 250);
   };
-  // eslint-disable-next-line tsmono/no-raw-use-effect -- baselined at rule introduction; migrate to a named hook or derived state
-  useEffect(
-    () => () => {
-      if (popoverCloseTimer.current !== null) {
-        window.clearTimeout(popoverCloseTimer.current);
-      }
-    },
-    []
-  );
+  useUnmount(() => {
+    if (popoverCloseTimer.current !== null) {
+      window.clearTimeout(popoverCloseTimer.current);
+    }
+  });
 
   const postRunCount = markers.filter((m) => m.postRun).length;
   const hasPostRun = postRunCount > 0;
@@ -289,11 +282,14 @@ const TimelineChartBody: FC<TimelineChartProps> = ({
       : plotLeft;
   };
 
-  interface Band {
-    kind: "active" | "connections" | "terminations";
-    model?: string;
-    top: number;
-  }
+  type Band =
+    | { kind: "active" | "terminations"; top: number }
+    | {
+        kind: "connections";
+        model: string;
+        lane: ConnectionLaneData;
+        top: number;
+      };
 
   // Bin terminations by ~8px time slice up front — the densest stack picks
   // the radius-ladder step and sets the band's height. Skipped until the
@@ -353,8 +349,9 @@ const TimelineChartBody: FC<TimelineChartProps> = ({
     cursor += termPlotBottom + 12;
   }
   for (const model of connectionModels) {
-    if (lanes[model]) {
-      bands.push({ kind: "connections", model, top: cursor });
+    const lane = lanes[model];
+    if (lane) {
+      bands.push({ kind: "connections", model, lane, top: cursor });
       cursor += kBandHeight;
     }
   }
@@ -532,9 +529,9 @@ const TimelineChartBody: FC<TimelineChartProps> = ({
     );
   };
 
-  const renderConnections = (band: Band) => {
-    const lane = lanes[band.model!]!;
-    const laneRetunes = retunes[band.model!] ?? [];
+  const renderConnections = (band: Extract<Band, { kind: "connections" }>) => {
+    const { lane } = band;
+    const laneRetunes = retunes[band.model] ?? [];
     // Shared helpers window-filter post-run retunes — a cap amended after
     // the run never inflates the y-scale or steps the guide.
     const capValues = laneCapValues(lane, laneRetunes, timeWindow.end);
@@ -704,7 +701,8 @@ const TimelineChartBody: FC<TimelineChartProps> = ({
                   const dy = baseline - dotRadius - my;
                   const raw = Math.round(dy / dotPitch);
                   const row = Math.min(sorted.length - 1, Math.max(0, raw));
-                  const t = sorted[row]!;
+                  const t = sorted[row];
+                  if (t === undefined) return;
                   // Movement within one dot's slice keeps the open popover.
                   if (
                     popoverCloseTimer.current === null &&
@@ -813,7 +811,7 @@ const TimelineChartBody: FC<TimelineChartProps> = ({
     /** Badge/diamond center x. */
     x: number;
     /** One marker, or a pixel-merged run of config markers. */
-    members: TimelineMarker[];
+    members: [TimelineMarker, ...TimelineMarker[]];
     postRun: boolean;
   }
 
@@ -841,7 +839,7 @@ const TimelineChartBody: FC<TimelineChartProps> = ({
         m.kind === "config"
     );
     const first = configs[0];
-    if (!first) return `tag/metadata edit, ${group.members[0]!.label}`;
+    if (!first) return `tag/metadata edit, ${group.members[0].label}`;
     const logCount = group.members.length - configs.length;
     const suffix =
       logCount > 0
@@ -1001,7 +999,7 @@ const TimelineChartBody: FC<TimelineChartProps> = ({
           mx - last.x < Math.max(kClusterGapPx, boxGap)
         ) {
           last.members.push(marker);
-          last.x = (x(last.members[0]!.time) + mx) / 2;
+          last.x = (x(last.members[0].time) + mx) / 2;
         } else {
           groups.push({ x: mx, members: [marker], postRun: false });
         }
@@ -1063,7 +1061,7 @@ const TimelineChartBody: FC<TimelineChartProps> = ({
             : "Config change"
           : `${configMembers.length} config change` +
             `${configMembers.length === 1 ? "" : "s"} · ${logCount} edit` +
-            `${logCount === 1 ? "" : "s"}`;
+            (logCount === 1 ? "" : "s");
     const left = Math.min(
       Math.max(markerHover.x - 24, 0),
       Math.max(width - 300, 0)
@@ -1230,7 +1228,7 @@ const TimelineChartBody: FC<TimelineChartProps> = ({
         crossReference={limitCrossReference?.(popover.sample)}
         onHold={hold}
         onRelease={scheduleClosePopover}
-        onOpenSample={onOpenSample}
+        sampleOpener={sampleOpener}
       />
     );
   };
@@ -1314,11 +1312,7 @@ interface PopoverBaseProps {
   /** Keeps the popover open while the pointer is inside it. */
   onHold: () => void;
   onRelease: () => void;
-  onOpenSample?: (
-    id: string | number,
-    epoch: number,
-    event: ReactMouseEvent
-  ) => void;
+  sampleOpener?: SampleOpener;
 }
 
 interface SamplePopoverProps extends PopoverBaseProps {
@@ -1337,7 +1331,7 @@ const SamplePopover: FC<SamplePopoverProps> = ({
   top,
   onHold,
   onRelease,
-  onOpenSample,
+  sampleOpener,
 }) => {
   const preview = inputString(sample.input).join(" ");
   const tokens = sampleTokens(sample);
@@ -1432,14 +1426,14 @@ const SamplePopover: FC<SamplePopoverProps> = ({
         {crossReference && (
           <div className={styles.popoverCallout}>{crossReference}</div>
         )}
-        {onOpenSample && (
-          <button
-            type="button"
+        {sampleOpener && (
+          <OpenSampleLink
+            opener={sampleOpener}
+            sample={sample}
             className={styles.popoverOpen}
-            onClick={(event) => onOpenSample(sample.id, sample.epoch, event)}
           >
             Open sample →
-          </button>
+          </OpenSampleLink>
         )}
       </div>
     </div>
